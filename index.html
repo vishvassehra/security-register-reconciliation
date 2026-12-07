@@ -84,13 +84,15 @@ dialog{border:0;padding:0;color:var(--ink);background:var(--sheet)}dialog::backd
 @media(max-width:620px){.files{grid-template-columns:minmax(0,1fr)}.slot{border-left:0;border-top:1px solid var(--line);padding:14px 18px}.mapg{grid-template-columns:minmax(0,1fr)}th,td{padding:7px 8px;font-size:13px}.flt input[type=search]{width:100%}.flt label{flex:1 1 130px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 @media print{:root{color-scheme:light}@page{size:A4 landscape;margin:11mm}body{background:#fff;font-size:11px;print-color-adjust:exact;-webkit-print-color-adjust:exact}header .act,.files,.scope,nav,.ex,.flt,.pg,.hint,#toast,.msg{display:none!important}.sheet{break-inside:avoid;margin-bottom:8px}.w{max-width:none;padding:0}th,td{padding:4px 8px}.kpi{grid-template-columns:repeat(6,1fr)}.kpi strong{font-size:15px}.kpi>*{padding:6px 10px}.two{grid-template-columns:1fr 1fr}.amt{text-decoration:none}}
+
+.file{display:grid;width:100%;padding-bottom:6px}.file+.file{border-top:1px solid var(--line);padding-top:7px}.add{margin-top:auto}
 </style></head><body>
 <header><div class="w"><h1><span>Okie Dokie</span> – Financial Reconciliation &amp; Audit Tool</h1><div class="act"><button class="btn" id="reset" hidden>New reconciliation</button></div></div></header>
 <main class="w" id="app">
 <section class="sheet files" id="files" aria-label="Reports"></section>
 <input type="file" id="pick" accept=".xlsx,.xls,.xlsb,.csv" multiple hidden>
 <div id="msgs"></div>
-<div id="start" class="scope"><button class="btn p" id="choose">Choose files</button><button class="btn" id="sample">Open sample data</button><span class="mut">Drop all three reports anywhere on this page. Files are read in this browser and are not uploaded.</span></div>
+<div id="start" class="scope"><button class="btn p" id="choose">Choose files</button><button class="btn" id="sample">Open sample data</button><span class="mut">Drop all reports anywhere on this page, several per box if needed. Files are read in this browser and are not uploaded.</span></div>
 <div id="out" hidden>
 <div class="scope" id="scope"></div>
 <nav role="tablist" id="tabs"></nav>
@@ -659,18 +661,37 @@ const days = (a, b) => Math.abs(Date.parse(a) - Date.parse(b)) / 864e5;
 const sum = (a, f) => a.reduce((s, x) => s + f(x), 0);
 const fy = d => d.slice(5, 7) >= '04' ? +d.slice(0, 4) : d.slice(0, 4) - 1;
 
+/* ---------- several reports in one slot ---------- */
+/* union of the periods of reports for the same group, and any hole between them */
+function cover(files) {
+  const a = files.map(f => f.meta).slice().sort((x, y) => (x.from || '') < (y.from || '') ? -1 : 1), gaps = []; let from = a[0].from, to = a[0].to;
+  for (const m of a.slice(1)) { if (to && m.from && Date.parse(m.from) - Date.parse(to) > 864e5) gaps.push([to, m.from]); if (to && (!m.to || m.to > to)) to = m.to; }
+  return { from, to, gaps };
+}
+/* a row present in two reports is one transaction; a row repeated inside one report is left for the duplicate check */
+function merge(files, id) {
+  const m = new Map(); let dropped = 0;
+  files.forEach(f => f.recs.forEach(r => { const k = id(r), g = m.get(k) || m.set(k, new Map()).get(k); (g.get(f) || g.set(f, []).get(f)).push(r); }));
+  const keep = new Set(); m.forEach(g => { let best = []; g.forEach(a => { if (a.length > best.length) best = a; }); g.forEach(a => dropped += a === best ? 0 : a.length); best.forEach(r => keep.add(r)); });
+  return { recs: [].concat(...files.map(f => f.recs)).filter(r => keep.has(r)), dropped };
+}
+const groupBy = (a, f) => { const m = new Map(); a.forEach(x => { const k = f(x); (m.get(k) || m.set(k, []).get(k)).push(x); }); return [...m.values()]; };
+
 /* ---------- reconcile ---------- */
 function reconcile(sources, opt) {
   opt = opt || {}; const issues = [], read1 = sources.map(s => read(s, issues));
   const erpF = read1.filter(f => f.kind === 'erp'), bkF = read1.filter(f => f.kind === 'books');
-  let erp = [].concat(...erpF.map(f => f.recs)); const books = [].concat(...bkF.map(f => f.recs)), bk = bkF[0], ledgers = [...new Set(bkF.map(f => f.meta.head).filter(Boolean))];
+  const mE = merge(erpF, r => [r.key, r.head, r.date, r.type, r.dr, r.cr, r.status, r.regno].join('|')), ledOf = new Map(); bkF.forEach(f => f.recs.forEach(r => ledOf.set(r, f.meta.head))); const mB = merge(bkF, r => [ledOf.get(r), r.type, r.ref, r.date, r.dr, r.cr, r.narr].join('|'));
+  let erp = mE.recs; const books = mB.recs, bk = bkF[0], bkG = groupBy(bkF, f => norm(f.meta.head)).map(g => g.sort((x, y) => (x.meta.from || '') < (y.meta.from || '') ? -1 : 1)), ledgers = [...new Set(bkF.map(f => f.meta.head).filter(Boolean))];
   const note = (sev, what, detail, file) => issues.push({ sev, file: file || '', row: '', what, detail, ref: '' });
+  if (mE.dropped) note('info', 'Same rows in more than one ERP report', `${mE.dropped} repeated rows counted once`);
+  if (mB.dropped) note('info', 'Same vouchers in more than one ledger report', `${mB.dropped} repeated vouchers counted once`);
   const checks = []; const check = (ok, name, a, b, lA, lB) => checks.push({ ok, name, a, b, lA, lB });
 
   /* fee head */
-  const heads = [...new Set(erp.map(e => e.head).filter(Boolean))], ledger = ledgers.join(' + '), ALL = '*', all1 = (erpF[0] && erpF[0].meta.head) || heads.join(' + ');
-  const pickH = opt.head || (heads.length > 1 ? heads.find(h => ledgers.length === 1 && norm(h) === norm(ledger)) || ALL : heads[0] || ALL), head = pickH === ALL ? all1 : pickH;
-  if (pickH === ALL && heads.length > 1) note('warn', 'ERP report contains more than one fee head', heads.map(h => { const a = erp.filter(e => e.head === h); return `${h}: ${a.length} rows, ${drcr(sum(a.filter(e => e.status === 'confirmed'), e => e.cr - e.dr))}`; }).join('; '));
+  const heads = [...new Set(erp.map(e => e.head).filter(Boolean))], ledger = ledgers.join(' + '), ALL = '*', mHeads = [...new Set(erpF.map(f => f.meta.head).filter(Boolean))], all1 = mHeads.join(' + ') || heads.join(' + ');
+  const pickH = opt.head || (heads.length > 1 ? heads.find(h => ledgers.length === 1 && mHeads.length < 2 && norm(h) === norm(ledger)) || ALL : heads[0] || ALL), head = pickH === ALL ? all1 : pickH;
+  if (pickH === ALL && heads.length > 1) note('warn', 'ERP reports contain more than one fee head', heads.map(h => { const a = erp.filter(e => e.head === h); return `${h}: ${a.length} rows, ${drcr(sum(a.filter(e => e.status === 'confirmed'), e => e.cr - e.dr))}`; }).join('; '));
   const other = pickH === ALL ? [] : erp.filter(e => e.head && e.head !== head); if (other.length) { erp = erp.filter(e => !e.head || e.head === head); note('info', 'Other fee heads left out', `${other.length} ERP rows belong to ${heads.filter(h => h !== head).join(', ')}`); }
   const LN = ledgers.map(norm), headOk = !ledger || !head || LN.every(l => l === norm(head)) || (LN.length === 1 && erp.some(e => norm(e.crLed) === LN[0] || norm(e.drLed) === LN[0]));
   check(headOk, 'Fee head is the same in ERP and books', head || 'not stated', ledger || 'not stated', 'ERP', 'Books');
@@ -686,7 +707,8 @@ function reconcile(sources, opt) {
     const s = (x, y, z) => `${inr(x)} Dr, ${inr(y)} Cr` + (isE ? `, ${inr(z)} adj.` : '');
     check(ok, `Rows add up to the report's own Total row`, s(d, c, a), s(f.stated.debit, f.stated.credit, f.stated.adj), f.fileName, 'Total row'); if (!ok) note('error', 'Rows do not add up to the Total row', `Rows ${s(d, c, a)}; Total row ${s(f.stated.debit, f.stated.credit, f.stated.adj)}`, f.fileName);
   }
-  const fileOpen = sum(bkF, f => f.opening || 0);
+  const fileOpen = sum(bkG, g => g[0].opening || 0);
+  for (const g of bkG) g.slice(1).forEach(f => { if (f.opening == null || !f.meta.from) return; const at = (g[0].opening || 0) + sum(books.filter(v => norm(ledOf.get(v)) === norm(f.meta.head) && v.date < f.meta.from), v => v.cr - v.dr), ok = at === f.opening; check(ok, 'Ledger reports follow on from each other', drcr(at), drcr(f.opening), 'Carried forward', `${f.fileName} opening`); if (!ok) note('error', 'Ledger opening balance does not follow from the earlier report', `Carried forward ${drcr(at)}, report opens at ${drcr(f.opening)}; a ledger report may be missing`, f.fileName); });
   for (const bk of bkF) if (bk.closing != null) { const fileClose = (bk.opening || 0) + sum(bk.recs, v => v.cr - v.dr), ok = fileClose === bk.closing; check(ok, 'Opening plus vouchers equals the ledger closing balance', drcr(fileClose), drcr(bk.closing), 'Computed', bk.meta.head || 'Ledger'); if (!ok) note('error', 'Ledger closing balance does not follow from its vouchers', `Computed ${drcr(fileClose)}; ledger shows ${drcr(bk.closing)}`, bk.fileName); }
   if (opt.noCancelled) note('error', 'Cancelled transactions report not uploaded', 'Cancelled receipts and their reversals in the books cannot be explained without it');
   if (!erp.length) note('error', 'No ERP transactions found', 'Check the column mapping');
@@ -694,8 +716,10 @@ function reconcile(sources, opt) {
 
   /* period */
   const lo = a => a.filter(Boolean).sort()[0] || null, hi = a => a.filter(Boolean).sort().pop() || null;
-  const eFrom = hi(erpF.map(f => f.meta.from)), eTo = lo(erpF.map(f => f.meta.to)), gen = lo(erpF.map(f => f.meta.generated));
-  const all = erp.concat(books).map(x => x.date), bFrom = hi(bkF.map(f => f.meta.from)) || lo(books.map(b => b.date)), bkTo = lo(bkF.map(f => f.meta.to)), bTo = bkTo || hi(all);
+  const eC = groupBy(erpF, f => (f.slot === 'cancelled' ? 'Cancelled' : 'Confirmed') + norm(f.meta.head)).map(g => Object.assign(cover(g), { n: `${g[0].slot === 'cancelled' ? 'Cancelled' : 'Confirmed'} ERP reports` })), bC = bkG.map(g => Object.assign(cover(g), { n: `Ledger reports for ${g[0].meta.head}` }));
+  eC.concat(bC).forEach(c => c.gaps.forEach(([a, b]) => note('error', 'Gap between reports', `${c.n}: nothing covers the days between ${fmtD(a)} and ${fmtD(b)}`)));
+  const eFrom = hi(eC.map(f => f.from)), eTo = lo(eC.map(f => f.to)), gen = lo(erpF.map(f => f.meta.generated));
+  const all = erp.concat(books).map(x => x.date), bFrom = hi(bC.map(f => f.from)) || lo(books.map(b => b.date)), bkTo = lo(bC.map(f => f.to)), bTo = bkTo || hi(all);
   const from = opt.from || hi([bFrom, eFrom]) || '1951-01-01', to = opt.to || lo([bTo, eTo]) || '2099-12-31';
   const inP = d => !!d && d >= from && d <= to;
   const same = (!eTo || !bkTo || eTo === bkTo); check(same, 'Reports run up to the same date', fmtD(eTo) || 'not stated', fmtD(bkTo) || 'not stated', 'ERP', 'Books'); if (!same) note('warn', 'Report end dates differ', `ERP ${fmtD(eTo)}, books ${fmtD(bkTo)}; compared up to ${fmtD(to)}`);
@@ -729,11 +753,15 @@ function reconcile(sources, opt) {
     const pick = (arr, e, type, side) => {
       const c = arr.filter(v => v.type === type && v.side === side), ex = c.filter(v => v.amt === e.amt); if (ex.length) return [ex.find(v => v.date === e.date) || ex[0]];
       if (c.length > 1 && sum(c, v => v.amt) === e.amt) return c; return null; };
+    /* one voucher covering several fee heads of the same receipt: share it out, same source row */
+    const share = (arr, rs, ty, sd) => groupBy(rs, r => ty(r.erp) + sd(r.erp)).forEach(g => { const e = g[0].erp, t = ty(e), s = sd(e), c = arr.filter(v => v.type === t && v.side === s); if (g.length < 2 || new Set(g.map(r => r.erp.head)).size < g.length || c.length !== 1 || c[0].amt !== sum(g, r => r.erp.amt)) return; const v = c[0]; take(arr, [v]); g.forEach(r => arr.push(Object.assign({}, v, { amt: r.erp.amt, dr: s === 'dr' ? r.erp.amt : 0, cr: s === 'cr' ? r.erp.amt : 0 }))); g.forEach(r => r.notes.push(`Voucher ${v.ref} of ${inr(v.amt)} covers ${g.length} fee heads`)); });
+    share(O, live, e => e.type, e => e.side); share(R, live.filter(r => r.erp.status === 'cancelled'), e => REVTYPE[e.type], e => flip(e.side));
     for (const r of live) { const g = pick(O, r.erp, r.erp.type, r.erp.side); if (g) { r.orig = g; take(O, g); } }
     for (const r of live) if (!r.orig.length) { const e = r.erp, c = O.filter(v => e.status === 'confirmed' || v.side === e.side); if (c.length) { const s = v => (v.side === e.side) * 4 + (v.amt === e.amt) * 2 + (v.type === e.type); const b = c.sort((x, y) => s(y) - s(x))[0]; r.orig = [b]; take(O, [b]); } }
     for (const r of live) if (r.erp.status === 'cancelled') { const e = r.erp, g = pick(R, e, REVTYPE[e.type], flip(e.side)) || pick(O, e, REVTYPE[e.type], flip(e.side)); if (g) { r.rev = g; g.forEach(v => (R.includes(v) ? take(R, [v]) : take(O, [v]))); } else if (R.length) { r.rev = [R.shift()]; } else { const w = O.find(v => v.side === flip(e.side)); if (w) { r.rev = [w]; take(O, [w]); } } }
     const left = O.concat(R); if (left.length) (live[live.length - 1] || res[0]).extra = left;
-    if (group.length > 1) group.forEach((e, i) => { const t = group.findIndex(x => x.date === e.date && x.amt === e.amt && x.side === e.side && x.status === e.status); if (t < i) res[i].issues.push(it(ST.DUP, 'Same transaction appears twice in the ERP report', 'Check whether ERP recorded this receipt twice')); });
+    if (group.length > 1) group.forEach((e, i) => { const t = group.findIndex(x => x.date === e.date && x.amt === e.amt && x.side === e.side && x.status === e.status && x.head === e.head); if (t < i) res[i].issues.push(it(ST.DUP, 'Same transaction appears twice in the ERP report', 'Check whether ERP recorded this receipt twice')); });
+    const cf = live.filter(r => r.erp.status === 'confirmed'); live.forEach(r => { if (r.erp.status === 'cancelled' && !r.orig.length && !r.rev.length && cf.some(c => c.erp.head === r.erp.head && c.erp.amt === r.erp.amt && c.erp.date === r.erp.date)) r.conflict = true; });
     results.push(...res);
   });
 
@@ -745,6 +773,8 @@ function reconcile(sources, opt) {
 
   /* judge every result */
   const post = (list, src, r, t, side, amt) => list.push({ src, b: bucket(t, side), side, amt, r });
+  /* if this ledger dates reversals on the original date, a missing one cannot be waiting in a later period */
+  const rvs = results.filter(r => r.erp && r.erp.status === 'cancelled' && r.rev[0]), sameDay = rvs.length >= 5 && rvs.filter(r => r.rev[0].date === r.erp.date).length / rvs.length >= .9;
   const expected = [], actual = [], kept = [];
   for (const r of results) {
     const e = r.erp, V = r.orig.concat(r.rev, r.extra), act = V.filter(v => inP(v.date)), add = (s, w, a) => r.issues.push(it(s, w, a)), ex = [];
@@ -756,7 +786,8 @@ function reconcile(sources, opt) {
       if (!e.amt) { if (V.some(v => v.amt)) add(ST.AMT, 'ERP amount is zero but the books carry a value', 'Check the receipt in ERP and correct whichever side is wrong'); }
       else {
         if (ein) post(ex, canc ? 'orig' : 'conf', r, e.type, e.side, e.amt);
-        if (!r.orig.length) {
+        if (r.conflict) add(ST.MAN, 'ERP lists this receipt number as both confirmed and cancelled; the books have only the confirmed posting', 'Check in ERP which entry is right and remove the other');
+        else if (!r.orig.length) {
           if (pre && canc) add(ST.MAN, 'Original voucher is dated before the ledger period', 'Upload a ledger that starts before ' + fmtD(e.date));
           else add(canc ? ST.NOORIG : ST.NOBOOK, canc ? 'Original voucher is not in the books' : 'ERP transaction has no voucher in the books', canc && !r.rev.length ? 'Nothing was posted for this cancelled transaction; confirm the sync and post both vouchers' : `Post the ${e.type} voucher for ${inr(e.amt)} dated ${fmtD(e.date)}`);
         } else {
@@ -777,7 +808,7 @@ function reconcile(sources, opt) {
             if (rd.slice(0, 7) !== e.date.slice(0, 7)) r.cross = true;
           } else if (rd && !inP(rd)) { r.cross = true; add(ST.MAN, `Cancelled on ${fmtD(rd)}, outside the selected period`, 'Verify the reversal in the ledger for that period'); }
           else if (!rd && !r.orig.length && ein) post(ex, 'rev', r, rt, rs, e.amt); // nothing posted at all: both vouchers are due, net effect nil
-          else if (!rd && gen && to < gen) add(ST.MAN, 'No reversal in the period, and ERP does not give the cancellation date', `Check the ledger after ${fmtD(to)} for the reversal`);
+          else if (!rd && gen && to < gen && !sameDay) add(ST.MAN, 'No reversal in the period, and ERP does not give the cancellation date', `Check the ledger after ${fmtD(to)} for the reversal`);
           else { post(ex, 'rev', r, rt, rs, e.amt); add(ST.NOREV, 'Cancelled in ERP but no reversal voucher in the books', `Post ${rt} ${rs === 'dr' ? 'Dr' : 'Cr'} ${inr(e.amt)} to reverse it`); }
         }
         if (r.extra.length) {
@@ -812,7 +843,7 @@ function reconcile(sources, opt) {
   const cancAll = kept.filter(r => r.erp && r.erp.status === 'cancelled'), canc = cancAll.filter(r => r.erp.amt);
   const noDate = canc.filter(r => !r.erp.cancelDate).length; if (noDate) { const sd = canc.filter(r => r.rev[0] && r.rev[0].date === r.erp.date).length; note('info', 'Cancellation date not in the ERP report', `${noDate} cancelled transactions have no cancellation date; ${sd} reversals in the books carry the original transaction date`); }
   canc.forEach(r => { const p = r.rev.map(v => v.postedAfter).find(Boolean); if (p) { r.postedAfter = p; r.backMonth = p.slice(0, 7) !== r.rev[0].date.slice(0, 7); } });
-  const bd = canc.filter(r => r.postedAfter); if (bd.length) note('warn', 'Reversals that look back-dated', `${bd.length} reversal vouchers are numbered after vouchers with later dates, ${bd.filter(r => r.backMonth).length} of them across a month end`, bk.fileName);
+  const bd = canc.filter(r => r.postedAfter); if (bd.length) note('warn', 'Reversals that look back-dated', `${bd.length} reversal vouchers are numbered after vouchers with later dates, ${bd.filter(r => r.backMonth).length} of them across a month end`);
 
   /* students refunded more than they paid */
   const stu = new Map(); erp.forEach(e => { if (e.status === 'confirmed' && e.regno && e.date <= to) { const o = stu.get(e.regno) || stu.set(e.regno, { n: 0, name: e.name }).get(e.regno); o.n += e.cr - e.dr; } });
@@ -834,11 +865,11 @@ function reconcile(sources, opt) {
   const gross = sum(expected, p => p.amt) + sum(actual.filter(a => a.src === 'none' || a.src === 'extra'), a => a.amt), gap = sum(kept, r => r.gap);
   const pct = (a, b) => !b ? 0 : a >= b ? 100 : Math.min(99.99, Math.floor(Math.max(0, a / b) * 10000) / 100);
   const errs = issues.filter(i => i.sev === 'error').length, bad = open.filter(r => r.tone === 'bad').length, man = open.length - bad;
-  const k = { txn: kept.filter(r => r.erp).length, vch: inBooks.length, ok: okN, open: open.length, bad, man, zero: kept.length - val.length, canc: cancAll.length, cancVal: canc.length, pend: canc.filter(r => r.issues.some(i => [ST.NOREV, ST.BADREV].includes(i.status)) || !r.rev.length).length, tPct: pct(okN, val.length), fPct: pct(gross - gap, gross), gap, valued: val.length };
+  const k = { txn: kept.filter(r => r.erp).length, vch: inBooks.length, ok: okN, open: open.length, bad, man, zero: kept.length - val.length, canc: cancAll.length, cancVal: canc.length, pend: canc.filter(r => !r.conflict && r.issues.some(i => [ST.NOREV, ST.BADREV].includes(i.status)) || !r.conflict && !r.rev.length).length, tPct: pct(okN, val.length), fPct: pct(gross - gap, gross), gap, valued: val.length };
   const verdict = !val.length ? 'empty' : open.length || errs || bal.diff ? (bad || errs || bal.diff ? 'bad' : 'warn') : 'ok';
   issues.sort((a, b) => 'error warn info'.indexOf(a.sev) - 'error warn info'.indexOf(b.sev));
   return { ST, results: kept, expected, actual, issues, checks, errs, bal, k, verdict, head, heads, pickH, ledger, ledgers, org: orgs[0] || bk.meta.org, from, to, bFrom, bTo, mapping: [...mp.values()], canc, cancAll,
-    files: read1.map(f => ({ name: f.fileName, kind: f.kind, slot: f.slot, rows: f.recs.length, summary: f.summary, bad: f.bad, confirmed: f.recs.filter(r => r.status === 'confirmed').length, cancelled: f.recs.filter(r => r.status === 'cancelled').length })) };
+    files: read1.map(f => ({ name: f.fileName, from: f.meta.from, to: f.meta.to, kind: f.kind, slot: f.slot, rows: f.recs.length, summary: f.summary, bad: f.bad, confirmed: f.recs.filter(r => r.status === 'confirmed').length, cancelled: f.recs.filter(r => r.status === 'cancelled').length })) };
 }
 /* sums for one cell of any statement */
 const pickP = (list, o) => list.filter(p => (!o.src || o.src === p.src) && (!o.b || o.b === p.b) && (!o.side || o.side === p.side));
@@ -850,7 +881,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = api; else 
 const E = Engine, { ST, inr, drcr, fmtD, sum, pickP, BUCKETS, BNAME } = E, $ = s => document.querySelector(s);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
 const SLOTS = { confirmed: 'ERP register – Confirmed', cancelled: 'ERP register – Cancelled', books: 'Accounting ledger report' };
-const S = { f: {}, opt: {}, R: null, tab: 'summary', err: [], pickSlot: null, more: [], skip: false, busy: 0, sample: false, exf: {} };
+const S = { f: { confirmed: [], cancelled: [], books: [] }, opt: {}, R: null, tab: 'summary', err: [], pickSlot: null, skip: false, busy: 0, sample: false, exf: {} };
 const inClaude = !!(window.claude && window.claude.use); let dl = null; if (inClaude) claude.use('downloads').then(d => dl = d);
 let tt; const toast = m => { const t = $('#toast'); t.textContent = m; t.hidden = false; clearTimeout(tt); tt = setTimeout(() => t.hidden = true, 4500); };
 const side = s => s === 'dr' ? 'Dr' : s === 'cr' ? 'Cr' : '';
@@ -870,30 +901,29 @@ function parse(buf) {
   });
 }
 function statusMix(book, L) { const c = { confirmed: 0, cancelled: 0 }; if (L.map.status != null) for (const r of book.sheets[L.sheet].rows.slice(L.header + 1)) { const s = r && r[L.map.status]; if (/cancel|void/i.test(s)) c.cancelled++; else if (/confirm|success|approv/i.test(s)) c.confirmed++; } return c; }
-const ledName = f => { for (const r of f.book.sheets[f.layout.sheet].rows.slice(0, f.layout.header)) for (const c of r || []) { const m = /ledger name\s*:?-?\s*(.*)/i.exec(E.txt(c)); if (m) return m[1]; } return f.fileName; };
+/* same slot, same headings apart from the print time: a fresh export of a report already here */
+const sign = f => f.book.sheets[f.layout.sheet].rows.slice(0, f.layout.header).map(r => (r || []).map(E.txt).join(' ').trim()).filter(x => x && !/^generated at/i.test(x)).join('|') || f.fileName;
+const files = () => [...S.f.confirmed, ...S.f.cancelled, ...S.f.books], none = () => ({ confirmed: [], cancelled: [], books: [] }), comb = () => S.f.confirmed.some(f => f.combined);
 async function addFiles(list, want) {
-  const addMore = want === 'more'; if (addMore) want = 'books'; let replace = want === 'books' && !addMore;
   S.err = []; S.busy++; draw();
-  if (S.sample) { S.f = {}; S.more = []; S.opt = {}; S.sample = false; }
+  if (S.sample) { S.f = none(); S.opt = {}; S.sample = false; }
   for (const f of list) {
     try {
       const book = await parse(await f.arrayBuffer()), L = E.detect(book), mix = L.kind === 'erp' ? statusMix(book, L) : null;
-      let slot = L.kind === 'books' ? 'books' : mix.confirmed && mix.cancelled ? 'confirmed' : mix.cancelled ? 'cancelled' : mix.confirmed ? 'confirmed' : /cancel/i.test(f.name) || want === 'cancelled' ? 'cancelled' : want === 'confirmed' || !S.f.confirmed ? 'confirmed' : 'cancelled';
+      let slot = L.kind === 'books' ? 'books' : mix.confirmed ? 'confirmed' : mix.cancelled ? 'cancelled' : want && want !== 'books' ? want : /cancel/i.test(f.name) || S.f.confirmed.length && !S.f.cancelled.length ? 'cancelled' : 'confirmed';
       if (L.missing.length && want) slot = want;
       if (want && slot !== want) S.err.push([0, `${f.name} was recognised as "${SLOTS[slot]}" and placed there.`]);
       if (L.missing.length && slot === 'books' !== (L.kind === 'books')) Object.assign(L, E.scan(book, slot === 'books' ? 'books' : 'erp'));
-      const nf = { slot, fileName: f.name, book, layout: L, combined: !!(mix && mix.confirmed && mix.cancelled) };
-      if (slot === 'books' && S.f.books && !replace) { const n = ledName(nf), all = [S.f.books, ...S.more], i = all.findIndex(x => ledName(x) === n); if (i < 0) S.more.push(nf); else { all[i] = nf; S.f.books = all[0]; S.more = all.slice(1); } if (L.missing.length) S.err.push([1, `${f.name}: columns not found (${L.missing.join(', ')}).`]); }
-      else { if (slot === 'books') { S.more = []; replace = false; } S.f[slot] = nf; }
-      if (S.f[slot].combined) delete S.f.cancelled;
+      const n = { slot, fileName: f.name, book, layout: L, combined: !!(mix && mix.confirmed && mix.cancelled) }, a = S.f[slot], k = a.findIndex(x => sign(x) === sign(n));
+      if (k < 0) a.push(n); else { S.err.push([0, `${f.name} replaced ${a[k].fileName}: same report and period.`]); a[k] = n; }
       S.skip = false; S.opt = {};
     } catch (x) { S.err.push([1, `${f.name} could not be read: ${x.message || x}. Save it again as .xlsx and retry.`]); }
   }
   S.busy--; run();
 }
 function run() {
-  const F = S.f, ready = F.confirmed && F.books && (F.cancelled || F.confirmed.combined || S.skip) && Object.values(F).concat(S.more).every(f => !f.layout.missing.length); S.R = null;
-  if (ready) try { S.R = E.reconcile(Object.values(F).concat(S.more), Object.assign({ noCancelled: !F.cancelled && !F.confirmed.combined }, S.opt)); } catch (x) { console.error(x); S.err.push([1, 'Reconciliation stopped: ' + x.message + '. Check the column mapping.']); }
+  const F = S.f, ready = F.confirmed.length && F.books.length && (F.cancelled.length || comb() || S.skip) && files().every(f => !f.layout.missing.length); S.R = null;
+  if (ready) try { S.R = E.reconcile(files(), Object.assign({ noCancelled: !F.cancelled.length && !comb() }, S.opt)); } catch (x) { console.error(x); S.err.push([1, 'Reconciliation stopped: ' + x.message + '. Check the column mapping.']); }
   draw();
 }
 
@@ -956,7 +986,7 @@ const lines = R => [['ERP Confirmed Transactions', R.expected, 'conf'], ['Origin
 const usedB = R => BUCKETS.filter(b => b[0] !== 'O' || pickP(R.expected.concat(R.actual), { b }).length);
 const val = (l, o) => sum(pickP(l, o), p => p.amt);
 const confRows = R => [['Receipt', 'RC'], ['Payment', 'PD'], ['Journal / Adjustment – Debit', 'JD'], ['Journal / Adjustment – Credit', 'JC']].map(([n, b]) => [n, pickP(R.expected, { src: 'conf', b })]);
-const cancRows = R => { const o = pickP(R.expected, { src: 'orig' }), t = k => o.filter(p => p.r.erp.type === k); return [['Cancelled Receipts', t('Receipt')], ['Cancelled Payments', t('Payment')], ['Cancelled Journals', t('Journal')], ['Total Original Cancelled Transactions', o, 1], ['Expected Reversal Entries', pickP(R.expected, { src: 'rev' })], ['Actual Reversal Entries in Books', pickP(R.actual, { src: 'rev' })], ['Pending / Incorrect Reversals', pickP(R.expected, { src: 'rev' }).filter(p => !p.r.rev.length || p.r.issues.some(i => [ST.NOREV, ST.BADREV].includes(i.status))), 1]]; };
+const cancRows = R => { const o = pickP(R.expected, { src: 'orig' }), t = k => o.filter(p => p.r.erp.type === k); return [['Cancelled Receipts', t('Receipt')], ['Cancelled Payments', t('Payment')], ['Cancelled Journals', t('Journal')], ['Total Original Cancelled Transactions', o, 1], ['Expected Reversal Entries', pickP(R.expected, { src: 'rev' })], ['Actual Reversal Entries in Books', pickP(R.actual, { src: 'rev' })], ['Pending / Incorrect Reversals', pickP(R.expected, { src: 'rev' }).filter(p => !p.r.conflict && !p.r.rev.length || p.r.issues.some(i => [ST.NOREV, ST.BADREV].includes(i.status))), 1]]; };
 const cancNet = R => sum(R.canc, r => sum(r.act, v => v.cr - v.dr));
 const balRows = R => { const b = R.bal; return [['Opening Balance', b.xOpen, b.bOpen], ['ERP Net Transaction Movement (confirmed)', b.eMove, null], ['Net Transaction Movement, expected / actual', b.xMove, b.bMove], ['Closing Balance, expected / actual', b.xClose, b.bClose, 1], ['Final Difference', null, b.diff, 1]]; };
 const headline = R => { const k = R.k; return R.verdict === 'ok' ? `${R.head} is fully reconciled` : R.verdict === 'empty' ? 'No transactions in this period' : R.verdict === 'warn' ? `${R.head}: ${pl(k.man, 'transaction')} to verify` : k.open ? `${R.head} is not reconciled: ${pl(k.open, 'open transaction')}` : `${R.head} is not reconciled: ${pl(R.errs, 'data error')} to clear`; };
@@ -1050,7 +1080,7 @@ function sheetOf(blocks, widths, filter) {
   ws['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: Math.max(0, r - 1), c: mx } }); ws['!cols'] = widths.map(w => ({ wch: w })); return ws;
 }
 const TX = { head: ['ERP reference', 'Student', 'Admission no.', 'Class', 'Date', 'ERP type', 'ERP status', 'ERP Debit', 'ERP Credit', 'Books voucher no.', 'Books voucher type', 'Books date', 'Books Debit', 'Books Credit', 'Difference (Cr less Dr)', 'Result', 'Issue', 'Suggested action', 'Source'], w: [17, 24, 20, 10, 13, 11, 12, 13, 13, 20, 20, 24, 13, 13, 14, 30, 44, 44, 44], num: [7, 8, 12, 13, 14] };
-const R0 = () => S.R, txRow = r => { const e = r.erp, v = vnos(r); return [r.ref, r.name, e ? e.regno : '', e ? e.cls : '', fmtD(r.date), r.type, cap(r.tstatus), RS(e ? e.dr : 0), RS(e ? e.cr : 0), v.map(x => x.ref).join(', '), v.map(x => x.type).join(', '), v.map(x => fmtD(x.date)).join(', '), RS(r.actdr), RS(r.actcr), RS(r.diff), r.status, r.issues.map(i => i.what).join('; '), r.issues.map(i => i.action).join('; '), [e, ...v].filter(Boolean).map(x => `${x.slot === 'books' ? (R0().ledgers.length > 1 ? x.file : 'Books') : 'ERP ' + x.slot} row ${x.row}`).join(', ')]; };
+const txRow = r => { const e = r.erp, v = vnos(r); return [r.ref, r.name, e ? e.regno : '', e ? e.cls : '', fmtD(r.date), r.type, cap(r.tstatus), RS(e ? e.dr : 0), RS(e ? e.cr : 0), v.map(x => x.ref).join(', '), v.map(x => x.type).join(', '), v.map(x => fmtD(x.date)).join(', '), RS(r.actdr), RS(r.actcr), RS(r.diff), r.status, r.issues.map(i => i.what).join('; '), r.issues.map(i => i.action).join('; '), [e, ...v].filter(Boolean).map(x => `${x.slot === 'books' ? (S.f.books.length > 1 ? x.file : 'Books') : S.f[x.slot].length > 1 ? x.file : 'ERP ' + x.slot} row ${x.row}`).join(', ')]; };
 const txSheet = (title, rows) => sheetOf([{ title, head: TX.head, rows: rows.map(txRow), num: TX.num, st: 15 }], TX.w, 1);
 const cvSheet = R => sheetOf([{ title: 'Cancelled Transaction Verification', head: ['ERP reference', 'Student', 'Original voucher type', 'Original amount', 'Accounting original voucher', 'Original date', 'Reversal voucher', 'Reversal date', 'Reversal amount', 'Net impact', 'Numbered after a voucher dated', 'Cross-period', 'Status', 'Issue'], num: [3, 8, 9], st: 12, rows: R.cancAll.map(r => [r.ref, r.name, `${r.type} ${side(r.erp.side)}`, RS(r.erp.amt), r.orig.map(v => `${v.type} ${v.ref}`).join(', '), r.orig.map(v => fmtD(v.date)).join(', '), r.rev.map(v => `${v.type} ${v.ref}`).join(', '), r.rev.map(v => fmtD(v.date)).join(', '), RS(sum(r.rev, v => v.amt)), RS(net(r)), fmtD(r.postedAfter), r.cross ? 'Yes' : 'No', r.status, r.issues.map(i => i.what).join('; ')]) }], [17, 24, 20, 14, 24, 14, 24, 14, 14, 12, 20, 12, 32, 44], 1);
 function xlsx(kind) {
@@ -1085,8 +1115,8 @@ function pdf() {
 function doExport(k) { try { if (k === 'pdf') pdf(); else if (k === 'print') { if (inClaude) { toast('Printing is blocked inside Claude. Saving the PDF instead.'); pdf(); } else { tab('summary'); setTimeout(() => window.print(), 60); } } else xlsx(k); } catch (x) { console.error(x); toast('Export failed: ' + x.message); } }
 
 /* ---------- column mapping ---------- */
-function mapper(slot) {
-  const f = S.f[slot], L = structuredClone(f.layout), D = $('#map'), kind = slot === 'books' ? 'books' : 'erp'; if (L.kind !== kind) Object.assign(L, E.scan(f.book, kind));
+function mapper(slot, j) {
+  const f = S.f[slot][j], L = structuredClone(f.layout), D = $('#map'), kind = slot === 'books' ? 'books' : 'erp'; if (L.kind !== kind) Object.assign(L, E.scan(f.book, kind));
   const paint = () => { const rows = f.book.sheets[L.sheet].rows, hd = rows[L.header] || [], n = Math.max(hd.length, ...rows.slice(L.header, L.header + 5).map(r => (r || []).length), 0);
     D.innerHTML = `<div class="top"><div><h2>Columns in ${esc(f.fileName)}</h2></div><button class="btn" data-x>Cancel</button></div><div class="mapg"><label>Worksheet<select id="mS">${f.book.sheets.map((s, i) => `<option value="${i}"${i === L.sheet ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}</select></label><label>Heading row<input id="mH" type="number" min="1" max="${rows.length}" value="${L.header + 1}"></label>${E.FIELDS[kind].map(([k, l, , q]) => `<label>${l}${q ? ' (required)' : ''}<select data-k="${k}"><option value="">Not in this report</option>${Array.from({ length: n }, (_, i) => `<option value="${i}"${L.map[k] === i ? ' selected' : ''}>${esc(XLSX.utils.encode_col(i) + ': ' + (E.txt(hd[i]) || 'no heading'))}</option>`).join('')}</select></label>`).join('')}</div><div class="top" style="border:0;justify-content:flex-start;align-items:center"><button class="btn p" id="mOk">Apply</button><span class="t-bad" id="mE"></span></div>`; };
   D.onchange = e => { const t = e.target; if (t.id === 'mS' || t.id === 'mH') { if (t.id === 'mS') { L.sheet = +t.value; Object.assign(L, E.scan({ sheets: [f.book.sheets[L.sheet]] }, kind), { sheet: +t.value }); } else { L.header = Math.max(0, t.value - 1); L.map = E.scan({ sheets: [{ rows: [f.book.sheets[L.sheet].rows[L.header] || []] }] }, kind).map; } paint(); } else if (t.dataset.k) { if (t.value === '') delete L.map[t.dataset.k]; else L.map[t.dataset.k] = +t.value; } };
@@ -1096,9 +1126,9 @@ function mapper(slot) {
 
 /* ---------- page ---------- */
 function draw() {
-  const R = S.R, F = S.f, any = Object.keys(F).length; document.body.classList.toggle('has', !!R);
-  $('#files').innerHTML = Object.entries(SLOTS).map(([k, l]) => { const f = F[k], c = k === 'cancelled' && F.confirmed && F.confirmed.combined, i = R && f && R.files.find(x => x.slot === k); return `<div class="slot"><b>${l}</b>${f ? `<span class="fn">${esc(f.fileName)}</span><span class="sm ${f.layout.missing.length ? 't-bad' : 'mut'}">${f.layout.missing.length ? 'Columns not found: ' + f.layout.missing.join(', ') : i ? pl(k === 'books' ? sum(R.files.filter(x => x.slot === k), x => x.rows) : i.rows, k === 'books' ? 'voucher' : 'transaction') + (f.combined ? `, ${i.cancelled} cancelled` : '') : 'Read'}</span>` : `<span class="mut">${c ? 'Included in the combined report' : S.busy ? 'Reading…' : 'Not added'}</span>`}<span class="row act">${c ? '' : `<button class="lnk" data-pick="${k}">${f ? 'Replace' : 'Choose file'}</button>`}${f ? `<button class="lnk" data-map="${k}">Columns</button>` : ''}${f && k === 'books' ? '<button class="lnk" data-pick="more">Add another ledger</button>' : ''}</span>${k === 'books' ? S.more.map((m, j) => `<span class="sm fn">+ ${esc(m.fileName)} <button class="lnk" data-rm="${j}">Remove</button></span>`).join('') : ''}</div>`; }).join('');
-  const askSkip = F.confirmed && F.books && !F.cancelled && !F.confirmed.combined && !S.skip;
+  const R = S.R, F = S.f, any = files().length; document.body.classList.toggle('has', !!R);
+  $('#files').innerHTML = Object.entries(SLOTS).map(([k, l]) => { const a = F[k], c = k === 'cancelled' && !a.length && comb(), all = files(); return `<div class="slot"><b>${l}</b>${a.map((f, j) => { const i = R && R.files[all.indexOf(f)], bad = f.layout.missing.length; return `<div class="file"><span class="fn">${esc(f.fileName)}</span><span class="sm ${bad ? 't-bad' : 'mut'}">${bad ? 'Columns not found: ' + f.layout.missing.join(', ') : i ? pl(i.rows, k === 'books' ? 'voucher' : 'transaction') + (f.combined ? `, ${i.cancelled} cancelled` : '') + (i.to ? `, ${i.from ? fmtD(i.from) + ' to ' : 'up to '}${fmtD(i.to)}` : '') : 'Read'}</span><span class="row act sm"><button class="lnk" data-map="${k}" data-j="${j}">Columns</button><button class="lnk" data-rm="${k}" data-j="${j}">Remove</button></span></div>`; }).join('') || `<span class="mut">${c ? 'Included in the combined report' : S.busy ? 'Reading…' : 'Not added'}</span>`}<button class="lnk act add" data-pick="${k}">${a.length ? 'Add another report' : 'Choose file'}</button></div>`; }).join('');
+  const askSkip = F.confirmed.length && F.books.length && !F.cancelled.length && !comb() && !S.skip;
   $('#msgs').innerHTML = S.err.map(([b, m]) => `<div class="msg ${b ? 'bad' : ''}">${esc(m)}</div>`).join('') + (S.sample ? '<div class="msg">Sample data with invented students and seeded errors.</div>' : '') + (askSkip && !S.busy ? '<div class="msg">Add the Cancelled report to finish. <button class="lnk" id="skip">Continue without it</button></div>' : '');
   $('#start').hidden = !!R; $('#out').hidden = !R; $('#reset').hidden = !any; if (!R) return;
   $('#scope').innerHTML = `<label>Fee head${R.heads.length > 1 ? `<select id="oH"><option value="*"${R.pickH === '*' ? ' selected' : ''}>All in report</option>${R.heads.map(h => `<option${h === R.pickH ? ' selected' : ''}>${esc(h)}</option>`).join('')}</select>` : `<b style="color:var(--ink);font-size:16px;min-height:40px;align-content:center">${esc(R.head)}</b>`}</label><label>From<input type="date" id="oF" value="${R.from}" min="${R.bFrom || ''}" max="${R.bTo || ''}"></label><label>To<input type="date" id="oT" value="${R.to}" min="${R.bFrom || ''}" max="${R.bTo || ''}"></label>${S.opt.from || S.opt.to ? '<button class="lnk" id="oR">Full period</button>' : ''}`;
@@ -1111,11 +1141,11 @@ function tab(t, st) {
 }
 document.addEventListener('click', e => {
   const q = s => e.target.closest(s); let t;
-  if ((t = q('[data-rm]'))) { S.more.splice(t.dataset.rm, 1); run(); } else if ((t = q('[data-d]'))) openDrill(DR[t.dataset.d]); else if ((t = q('[data-r]'))) { const r = S.R.results[t.dataset.r]; openDrill({ title: `${r.name || 'Voucher'} ${r.ref || ''}`, r }); }
+  if ((t = q('[data-rm]'))) { S.f[t.dataset.rm].splice(t.dataset.j, 1); S.err = []; S.opt = {}; run(); } else if ((t = q('[data-d]'))) openDrill(DR[t.dataset.d]); else if ((t = q('[data-r]'))) { const r = S.R.results[t.dataset.r]; openDrill({ title: `${r.name || 'Voucher'} ${r.ref || ''}`, r }); }
   else if ((t = q('[data-go]'))) document.getElementById(t.dataset.go).scrollIntoView({ block: 'start' }); else if ((t = q('[data-x]'))) t.closest('dialog').close(); else if (e.target.id === 'drill') e.target.close();
   else if ((t = q('[data-tab]'))) tab(t.dataset.tab, t.dataset.st); else if ((t = q('[data-ex]'))) doExport(t.dataset.ex);
-  else if ((t = q('[data-pick]'))) { S.pickSlot = t.dataset.pick; $('#pick').multiple = false; $('#pick').click(); } else if ((t = q('[data-map]'))) mapper(t.dataset.map);
-  else if (q('#choose')) { S.pickSlot = null; $('#pick').multiple = true; $('#pick').click(); } else if (q('#sample')) sample(); else if (q('#skip')) { S.skip = true; run(); } else if (q('#reset')) { Object.assign(S, { f: {}, more: [], opt: {}, R: null, tab: 'summary', err: [], skip: false, sample: false }); draw(); } else if (q('#oR')) { delete S.opt.from; delete S.opt.to; run(); }
+  else if ((t = q('[data-pick]'))) { S.pickSlot = t.dataset.pick; $('#pick').multiple = true; $('#pick').click(); } else if ((t = q('[data-map]'))) mapper(t.dataset.map, t.dataset.j);
+  else if (q('#choose')) { S.pickSlot = null; $('#pick').multiple = true; $('#pick').click(); } else if (q('#sample')) sample(); else if (q('#skip')) { S.skip = true; run(); } else if (q('#reset')) { Object.assign(S, { f: none(), opt: {}, R: null, tab: 'summary', err: [], skip: false, sample: false }); draw(); } else if (q('#oR')) { delete S.opt.from; delete S.opt.to; run(); }
 });
 $('#pick').onchange = e => { const l = [...e.target.files]; e.target.value = ''; if (l.length) addFiles(l, S.pickSlot); };
 $('#scope').onchange = e => { const t = e.target; if (t.id === 'oH') S.opt.head = t.value; else { const a = $('#oF').value, b = $('#oT').value; if (!a || !b || a > b) return toast('Choose a From date on or before the To date.'); S.opt.from = a; S.opt.to = b; } run(); };
@@ -1133,7 +1163,7 @@ function sample() {
   [[10, 'LB-701', 'Receipt', 1000, 1], [11, 'LB-702', 'Receipt', 1000, 0], [12, 'LB -32', 'Payment', 1000, 1], [13, 'LB-703', 'Journal', 500, 2]].forEach(([i, r, t, a, k]) => { e(X, i, r, t, a, 'cancelled'); const s = t === 'Payment' ? 'dr' : 'cr'; b(i, r, t, s, a); if (k) b(i, r, E.REVTYPE[t], k === 2 ? s : E.flip(s), a, 1); });
   B.push([dt(6), 'Cash', 'Being amount received', 'Receipt', '990', null, 1000]);
   const F = (slot, rows) => { const book = { sheets: [{ name: 'Report', rows }] }; return { slot, fileName: `Sample ${slot}.xlsx`, book, layout: E.detect(book) }; };
-  Object.assign(S, { f: { confirmed: F('confirmed', C), cancelled: F('cancelled', X), books: F('books', B) }, more: [], opt: {}, err: [], sample: true, tab: 'summary' }); run();
+  Object.assign(S, { f: { confirmed: [F('confirmed', C)], cancelled: [F('cancelled', X)], books: [F('books', B)] }, opt: {}, err: [], sample: true, tab: 'summary' }); run();
 }
 draw();
 }
